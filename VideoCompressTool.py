@@ -8,7 +8,7 @@ from PyQt6.QtWidgets import (
     QWidget, QLabel, QFileDialog, QHBoxLayout, QSpinBox,
     QDoubleSpinBox, QCheckBox, QTreeWidget, QTreeWidgetItem,
     QHeaderView, QStyle, QProgressBar, QMessageBox,
-    QStatusBar, QTreeWidgetItemIterator
+    QStatusBar, QTreeWidgetItemIterator, QComboBox
 )
 from PyQt6.QtCore import (
     Qt, QThread, pyqtSignal, QSize, QTimer
@@ -19,6 +19,137 @@ import datetime
 import sqlite3  # 添加 sqlite3 导入
 import multiprocessing
 import sys
+
+
+# 压缩方案配置（带详细对比信息）
+COMPRESSION_SCHEMES = {
+    'fast': {
+        'name': '快速压缩',
+        'description': '速度快，省CPU，发热少',
+        'preset': 'ultrafast',
+        'crf': 23,
+        'codec': 'libx264',
+        'use_hardware': False,
+        'speed': '★★★★★',
+        'quality': '★★★☆☆',
+        'cpu_usage': '低',
+        'compression': '30%',
+        'scene': '日常备份、快速处理',
+    },
+    'balanced': {
+        'name': '均衡模式',
+        'description': '速度和画质平衡',
+        'preset': 'medium',
+        'crf': 20,
+        'codec': 'libx264',
+        'use_hardware': False,
+        'speed': '★★★☆☆',
+        'quality': '★★★★☆',
+        'cpu_usage': '中',
+        'compression': '50%',
+        'scene': '日常分享（推荐）',
+    },
+    'quality': {
+        'name': '高质量',
+        'description': '画质更好，体积更小，速度较慢',
+        'preset': 'slow',
+        'crf': 18,
+        'codec': 'libx264',
+        'use_hardware': False,
+        'speed': '★★☆☆☆',
+        'quality': '★★★★★',
+        'cpu_usage': '高',
+        'compression': '60%',
+        'scene': '高质量存档、重要素材',
+    },
+    'hevc': {
+        'name': 'H.265高效',
+        'description': '压缩率最高，适合存档，速度慢',
+        'preset': 'medium',
+        'crf': 23,
+        'codec': 'libx265',
+        'use_hardware': False,
+        'speed': '★★☆☆☆',
+        'quality': '★★★★★',
+        'cpu_usage': '高',
+        'compression': '70%',
+        'scene': '长期存档、节省空间',
+    },
+}
+
+# 硬件加速方案配置
+HARDWARE_SCHEMES = {
+    'videotoolbox_h264': {
+        'name': '硬件加速 H.264',
+        'description': 'Mac专用，速度最快，CPU占用最低',
+        'codec': 'h264_videotoolbox',
+        'quality': 75,
+        'use_hardware': True,
+        'speed': '★★★★★',
+        'quality': '★★★★☆',
+        'cpu_usage': '极低',
+        'compression': '40%',
+        'scene': 'Mac日常使用、快速处理',
+    },
+    'videotoolbox_hevc': {
+        'name': '硬件加速 H.265',
+        'description': 'Mac专用，高压缩+硬件加速',
+        'codec': 'hevc_videotoolbox',
+        'quality': 75,
+        'use_hardware': True,
+        'speed': '★★★★★',
+        'quality': '★★★★★',
+        'cpu_usage': '极低',
+        'compression': '65%',
+        'scene': 'Mac存档、最佳选择',
+    },
+}
+
+# 检测系统是否支持硬件加速
+def check_hardware_acceleration():
+    """检测系统支持的硬件加速方案"""
+    schemes = {}
+
+    # 检测 macOS VideoToolbox
+    if platform.system() == 'Darwin':
+        result = subprocess.run(
+            ['ffmpeg', '-hide_banner', '-encoders'],
+            capture_output=True, text=True
+        )
+        if 'h264_videotoolbox' in result.stdout:
+            schemes['videotoolbox_h264'] = HARDWARE_SCHEMES['videotoolbox_h264'].copy()
+        if 'hevc_videotoolbox' in result.stdout:
+            schemes['videotoolbox_hevc'] = HARDWARE_SCHEMES['videotoolbox_hevc'].copy()
+
+    # 检测 NVIDIA NVENC (Windows/Linux)
+    if platform.system() == 'Windows':
+        result = subprocess.run(
+            ['ffmpeg', '-hide_banner', '-encoders'],
+            capture_output=True, text=True
+        )
+        if 'h264_nvenc' in result.stdout:
+            schemes['nvenc_h264'] = {
+                'name': 'NVIDIA硬件加速 H.264',
+                'description': 'NVIDIA显卡加速，速度快',
+                'codec': 'h264_nvenc',
+                'preset': 'fast',
+                'use_hardware': True,
+                'speed': '★★★★★',
+                'quality': '★★★★☆',
+                'cpu_usage': '极低',
+                'compression': '45%',
+                'scene': 'NVIDIA显卡用户',
+            }
+
+    return schemes
+
+# 获取所有可用的压缩方案
+def get_all_compression_schemes():
+    """获取所有可用的压缩方案"""
+    schemes = COMPRESSION_SCHEMES.copy()
+    hw_schemes = check_hardware_acceleration()
+    schemes.update(hw_schemes)
+    return schemes
 
 
 """
@@ -66,9 +197,10 @@ class VideoCompressThread(QThread):
         self.tree = tree_widget
         self.is_running = True
         self.current_process = None
-        # 从主窗口获取当前设置的 CPU 核心数
+        # 从主窗口获取当前设置的 CPU 核心数和压缩方案
         window = tree_widget.window()
         self.cpu_cores = window.cpu_spin.value() if window else max(1, multiprocessing.cpu_count() // 2)
+        self.scheme_id, self.scheme = window.get_current_scheme() if window else ('balanced', COMPRESSION_SCHEMES['balanced'])
 
     def update_quantization_coef(self, new_coef):
         """更新量化系数"""
@@ -79,6 +211,68 @@ class VideoCompressThread(QThread):
         """更新 CPU 核心数"""
         self.cpu_cores = new_cores
         print(f"CPU 核心数已更新为：{new_cores}")
+
+    def update_scheme(self, scheme_id, scheme):
+        """更新压缩方案"""
+        self.scheme_id = scheme_id
+        self.scheme = scheme
+        print(f"压缩方案已更新为：{scheme.get('name', scheme_id)}")
+
+    def build_ffmpeg_command(self, input_video_path, output_video_path, appropriate_bitrate):
+        """根据当前方案构建 ffmpeg 命令"""
+        command = ['ffmpeg', '-i', input_video_path]
+
+        # 添加编码器参数
+        codec = self.scheme.get('codec', 'libx264')
+
+        if self.scheme.get('use_hardware'):
+            # 硬件加速方案
+            command.extend(['-vcodec', codec])
+            if codec.endswith('videotoolbox'):
+                # VideoToolbox 使用 quality 参数
+                quality = self.scheme.get('quality', 75)
+                command.extend(['-q:v', str(quality)])
+            elif codec.endswith('nvenc'):
+                # NVENC 使用 preset
+                preset = self.scheme.get('preset', 'fast')
+                command.extend(['-preset', preset])
+        else:
+            # 软件编码方案
+            command.extend(['-vcodec', codec])
+
+            # 添加 preset
+            preset = self.scheme.get('preset', 'medium')
+            command.extend(['-preset', preset])
+
+            # 添加 CRF 参数（优先使用 CRF，fallback 到比特率）
+            if 'crf' in self.scheme:
+                # CRF 模式下，量化系数影响 CRF 值
+                crf = int(self.quantization_coef * 100)  # 将 0.01-1.00 映射到 CRF
+                crf = max(0, min(51, crf))  # 限制在有效范围内
+                command.extend(['-crf', str(crf)])
+            else:
+                # 使用比特率模式
+                command.extend(['-b:v', str(appropriate_bitrate)])
+
+        # 通用参数
+        command.extend([
+            '-movflags', '+faststart',
+            '-progress', 'pipe:1',
+            '-nostats',
+            '-loglevel', 'error',
+            '-y',
+        ])
+
+        # 像素格式
+        if not codec.endswith('videotoolbox'):
+            command.extend(['-pix_fmt', 'yuv420p'])
+
+        # 线程数（非硬件加速时使用）
+        if not self.scheme.get('use_hardware'):
+            command.extend(['-threads', str(self.cpu_cores)])
+
+        command.append(output_video_path)
+        return command
 
     def run(self):
         if not os.path.exists(self.target_folder):
@@ -225,21 +419,10 @@ class VideoCompressThread(QThread):
                     self.progress_signal.emit(progress_data)
 
                     # 直接压缩为目标文件
-                    try:                        
-                        # 添加 -progress pipe:1 参数来输出进度信息
-                        command = [
-                            'ffmpeg', '-i', input_video_path,
-                            '-b:v', str(appropriate_bitrate),
-                            '-movflags', '+faststart',  # 添加 faststart 标志以支持流媒体和快速预览
-                            '-tag:v', 'avc1',  # 使用 avc1 标签代替 H264，提高兼容性
-                            '-progress', 'pipe:1',  # 输出进度到管道
-                            '-nostats',  # 禁用默认统计信息
-                            '-loglevel', 'error',  # 只显示错误信息
-                            '-y',  # 自动覆盖
-                            '-pix_fmt', 'yuv420p',  # 使用更通用的像素格式
-                            '-threads', str(self.cpu_cores),  # 添加线程数参数
-                            output_video_path
-                        ]
+                    try:
+                        # 使用当前方案的命令构建方法
+                        command = self.build_ffmpeg_command(input_video_path, output_video_path, appropriate_bitrate)
+                        print(f"使用压缩方案: {self.scheme.get('name', '未知')}")
                         creation_flags = subprocess.CREATE_NO_WINDOW if platform.system() == 'Windows' else 0
                         self.current_process = subprocess.Popen(
                             command,
@@ -722,130 +905,6 @@ class VideoCompressThread(QThread):
             print(f"简单复制元数据失败：{e}")
             return False
 
-    def save_compression_history(self, file_path, compression_info):
-        """保存压缩历史到SQLite数据库"""
-        try:
-            # 如果是文件不存在或无需压缩的状态，不保存
-            if compression_info.get('status') in ["文件不存在", "无需压缩"]:
-                return
-
-            # 在当前线程创建新的数据库连接
-            with sqlite3.connect('compression_history.db') as conn:
-                cursor = conn.cursor()
-                
-                # 确保表存在
-                cursor.execute('''CREATE TABLE IF NOT EXISTS compression_history
-                    (file_path TEXT PRIMARY KEY,
-                    file_name TEXT,
-                    duration TEXT,
-                    original_size INTEGER,
-                    original_bitrate REAL,
-                    target_bitrate REAL,
-                    compressed_size INTEGER,
-                    compression_ratio REAL,
-                    impact_level TEXT,
-                    status TEXT,
-                    compression_time TEXT)''')
-                
-                # 检查是否已存在记录
-                cursor.execute('SELECT status FROM compression_history WHERE file_path = ?', (file_path,))
-                existing_record = cursor.fetchone()
-                
-                # 如果记录存在且状态为"完成"，只在新状态也是"完成"时才更新
-                if existing_record and existing_record[0] == "完成" and compression_info.get('status') != "完成":
-                    return
-
-                # 准备数据
-                data = {
-                    'file_path': file_path,
-                    'file_name': os.path.basename(file_path),
-                    'duration': compression_info.get('duration', ''),
-                    'original_size': compression_info.get('original_size', 0),
-                    'original_bitrate': compression_info.get('original_bitrate', 0),
-                    'target_bitrate': compression_info.get('target_bitrate', 0),
-                    'compressed_size': compression_info.get('compressed_size', 0),
-                    'compression_ratio': compression_info.get('compression_ratio', 0),
-                    'impact_level': compression_info.get('impact_level', ''),
-                    'status': compression_info.get('status', ''),
-                    'compression_time': datetime.datetime.now().isoformat()
-                }
-
-                # 清理空值和0值
-                data = {k: v for k, v in data.items() if v not in [None, '', 0]}
-
-                # 构建SQL语句
-                fields = ', '.join(data.keys())
-                placeholders = ', '.join(['?' for _ in data])
-                values = tuple(data.values())
-
-                # 使用REPLACE语法进行插入或更新
-                sql = f'REPLACE INTO compression_history ({fields}) VALUES ({placeholders})'
-                cursor.execute(sql, values)
-                conn.commit()
-
-        except Exception as e:
-            print(f"保存压缩历史失败：{e}")
-
-    def load_compression_history(self):
-        """从SQLite数据库加载压缩历史"""
-        try:
-            # 在当前线程创建新的数据库连接
-            with sqlite3.connect('compression_history.db') as conn:
-                cursor = conn.cursor()
-                
-                # 确保表存在
-                cursor.execute('''CREATE TABLE IF NOT EXISTS compression_history
-                    (file_path TEXT PRIMARY KEY,
-                    file_name TEXT,
-                    duration TEXT,
-                    original_size INTEGER,
-                    original_bitrate REAL,
-                    target_bitrate REAL,
-                    compressed_size INTEGER,
-                    compression_ratio REAL,
-                    impact_level TEXT,
-                    status TEXT,
-                    compression_time TEXT)''')
-                
-                cursor.execute('SELECT * FROM compression_history')
-                rows = cursor.fetchall()
-                
-                # 转换为字典格式
-                history = {}
-                columns = [description[0] for description in cursor.description]
-                
-                for row in rows:
-                    record = dict(zip(columns, row))
-                    file_path = record.pop('file_path')  # 移除并获取文件路径
-                    history[file_path] = record
-                
-                return history
-        except Exception as e:
-            print(f"加载压缩历史失败：{e}")
-            return {}
-
-    def load_settings(self):
-        """加载设置"""
-        try:
-            with open(self.settings_file, 'r', encoding='utf-8') as f:
-                settings = json.load(f)
-                self.source_folder = settings.get('last_folder', '')
-                self.coef_spin.setValue(settings.get('quantization_coef', 0.12))
-                self.replace_source_cb.setChecked(settings.get('replace_source', False))
-                self.show_thumbnail_cb.setChecked(settings.get('show_thumbnail', True))
-                # 加载 CPU 核心数设置
-                cpu_cores = settings.get('cpu_cores', max(1, multiprocessing.cpu_count() // 2))
-                self.cpu_spin.setValue(cpu_cores)
-                if self.source_folder:
-                    self.source_path_label.setText(f"源文件夹：{self.source_folder}")
-                    self.update_file_list()
-        except (FileNotFoundError, json.JSONDecodeError):
-            self.source_folder = ''
-            self.coef_spin.setValue(0.12)
-            self.replace_source_cb.setChecked(False)
-            self.show_thumbnail_cb.setChecked(True)
-            # 设置默认 CPU 核心数
-            self.cpu_spin.setValue(max(1, multiprocessing.cpu_count() // 2))
 
 class ThumbnailLoader(QThread):
     thumbnail_ready = pyqtSignal(object, QPixmap)
@@ -959,16 +1018,14 @@ class MainWindow(QMainWindow):
         super().__init__()
         # 初始化数据库
         self.init_database()
-        # 先定义所有需要的方法
-        self.init_methods()
-        
+
         self.setWindowTitle("视频批量压缩工具")
         self.setMinimumSize(800, 600)
-        
+
         # 加载窗口设置
         self.settings_file = "settings.json"
         self.load_window_settings()
-        
+
         # 主布局
         main_widget = QWidget()
         self.setCentralWidget(main_widget)
@@ -987,27 +1044,39 @@ class MainWindow(QMainWindow):
 
         # 将量化系数和CPU核心数放在同一行
         params_layout = QHBoxLayout()
-        
+
+        # 压缩方案选择
+        scheme_label = QLabel("压缩方案:")
+        self.scheme_combo = QComboBox()
+        self.scheme_combo.setFixedWidth(140)
+        self.scheme_combo.currentTextChanged.connect(self.on_scheme_changed)
+
+        params_layout.addWidget(scheme_label)
+        params_layout.addWidget(self.scheme_combo)
+
+        # 添加一些间距
+        params_layout.addSpacing(10)
+
         # 量化系数设置
-        coef_label = QLabel("量化系数(0.07-0.15)：")
+        coef_label = QLabel("量化系数:")
         self.coef_spin = QDoubleSpinBox()
         self.coef_spin.setRange(0.01, 1.00)
         self.coef_spin.setSingleStep(0.01)
         self.coef_spin.setDecimals(2)
         self.coef_spin.setValue(0.12)
         self.coef_spin.valueChanged.connect(self.on_coef_changed)
-        
+
         # 添加警告提示
         self.coef_warning = QLabel("")
         self.coef_warning.setStyleSheet("color: red")
-        
+
         params_layout.addWidget(coef_label)
         params_layout.addWidget(self.coef_spin)
         params_layout.addWidget(self.coef_warning)
-        
+
         # 添加一些间距
-        params_layout.addSpacing(20)
-        
+        params_layout.addSpacing(10)
+
         # CPU核心数设置
         cpu_label = QLabel("CPU核心数:")
         self.cpu_spin = QSpinBox()
@@ -1017,9 +1086,22 @@ class MainWindow(QMainWindow):
         self.cpu_spin.valueChanged.connect(self.on_cpu_changed)
         params_layout.addWidget(cpu_label)
         params_layout.addWidget(self.cpu_spin)
-        
+
+        # 方案说明标签
+        self.scheme_description = QLabel("")
+        self.scheme_description.setStyleSheet("color: #666; font-size: 11px")
+
         params_layout.addStretch()  # 添加弹性空间
         layout.addLayout(params_layout)
+
+        # 方案说明显示区域
+        layout.addWidget(self.scheme_description)
+
+        # 初始化压缩方案（UI创建之后）
+        self.init_compression_schemes()
+
+        # 先定义所有需要的方法
+        self.init_methods()
 
         # 将表格改为树形结构
         self.tree = QTreeWidget()
@@ -1070,6 +1152,12 @@ class MainWindow(QMainWindow):
         self.select_all_button.clicked.connect(self.select_all_items)
         self.select_all_button.setFixedWidth(60)
         options_layout.addWidget(self.select_all_button)
+        
+        # 添加取消选择按钮
+        self.deselect_all_button = QPushButton("取消")
+        self.deselect_all_button.clicked.connect(self.deselect_all_items)
+        self.deselect_all_button.setFixedWidth(60)
+        options_layout.addWidget(self.deselect_all_button)
         
         # 添加反选按钮
         self.invert_selection_button = QPushButton("反选")
@@ -1138,6 +1226,120 @@ class MainWindow(QMainWindow):
 
         # 创建菜单栏
         self.create_menus()
+
+    def init_compression_schemes(self):
+        """初始化压缩方案选择器"""
+        self.all_schemes = get_all_compression_schemes()
+        # 阻塞所有初始化过程中的信号
+        self.scheme_combo.blockSignals(True)
+        self.scheme_combo.currentTextChanged.disconnect(self.on_scheme_changed)
+        self.scheme_combo.clear()
+
+        for scheme_id, scheme in self.all_schemes.items():
+            display_text = f"{scheme['name']} - {scheme['description']}"
+            self.scheme_combo.addItem(display_text, scheme_id)
+
+        # 恢复连接后再设置
+        self.scheme_combo.currentTextChanged.connect(self.on_scheme_changed)
+        self.scheme_combo.blockSignals(False)
+        
+        # 加载保存的设置（不保存，因为只是恢复状态）
+        self._loading_scheme = True
+        try:
+            with open(self.settings_file, 'r', encoding='utf-8') as f:
+                settings = json.load(f)
+                saved_scheme = settings.get('compression_scheme', 'balanced')
+                self._apply_scheme(saved_scheme)
+        except (FileNotFoundError, json.JSONDecodeError):
+            self._apply_scheme('balanced')
+        finally:
+            self._loading_scheme = False
+    
+    def _apply_scheme(self, scheme_id):
+        """内部方法：应用压缩方案（不触发保存）"""
+        for i in range(self.scheme_combo.count()):
+            if self.scheme_combo.itemData(i) == scheme_id:
+                self.scheme_combo.setCurrentIndex(i)
+                self.update_scheme_description(scheme_id)
+                return
+        # 没找到则选择第一个
+        if self.scheme_combo.count() > 0:
+            self.scheme_combo.setCurrentIndex(0)
+
+    def set_compression_scheme(self, scheme_id):
+        """设置当前压缩方案"""
+        for i in range(self.scheme_combo.count()):
+            if self.scheme_combo.itemData(i) == scheme_id:
+                self.scheme_combo.blockSignals(True)
+                self.scheme_combo.setCurrentIndex(i)
+                self.scheme_combo.blockSignals(False)
+                self.update_scheme_description(scheme_id)
+                return
+
+        # 如果没找到，回退到第一个方案
+        if self.scheme_combo.count() > 0:
+            self.scheme_combo.setCurrentIndex(0)
+
+    def update_scheme_description(self, scheme_id):
+        """更新方案说明 - 显示详细对比"""
+        if scheme_id in self.all_schemes:
+            scheme = self.all_schemes[scheme_id]
+            
+            # 构建详细对比信息
+            speed = scheme.get('speed', '★★★☆☆')
+            quality = scheme.get('quality', '★★★★☆')
+            cpu = scheme.get('cpu_usage', '中')
+            compression = scheme.get('compression', '50%')
+            scene = scheme.get('scene', '')
+            
+            # 格式化显示
+            desc = f"速度:{speed} | 画质:{quality} | CPU:{cpu} | 压缩:{compression}"
+            if scene:
+                desc += f" | 场景:{scene}"
+            
+            self.scheme_description.setText(desc)
+            
+            # 同时更新 tooltip
+            tooltip = f"""<b>{scheme['name']}</b><br>
+            <b>速度:</b> {speed}<br>
+            <b>画质:</b> {quality}<br>
+            <b>CPU占用:</b> {cpu}<br>
+            <b>压缩率:</b> {compression}<br>
+            <b>适用场景:</b> {scene}<br>
+            <br><i>{scheme['description']}</i>"""
+            self.scheme_combo.setToolTip(tooltip)
+            
+            # 根据方案类型调整控件状态
+            if scheme.get('use_hardware'):
+                self.cpu_spin.setEnabled(False)
+                self.coef_spin.setEnabled(False)
+            else:
+                self.cpu_spin.setEnabled(True)
+                self.coef_spin.setEnabled(True)
+
+    def on_scheme_changed(self, text):
+        """处理方案变化"""
+        if getattr(self, '_loading_scheme', False):
+            return  # 初始化期间不保存
+        scheme_id = self.scheme_combo.currentData()
+        if scheme_id:
+            self.update_scheme_description(scheme_id)
+            self.save_scheme_setting(scheme_id)
+
+    def save_scheme_setting(self, scheme_id):
+        """保存方案设置"""
+        try:
+            settings = {}
+            if os.path.exists(self.settings_file):
+                with open(self.settings_file, 'r', encoding='utf-8') as f:
+                    settings = json.load(f)
+
+            settings['compression_scheme'] = scheme_id
+
+            with open(self.settings_file, 'w', encoding='utf-8') as f:
+                json.dump(settings, f, ensure_ascii=False, indent=4)
+        except Exception as e:
+            print(f"保存方案设置失败：{e}")
 
     def init_methods(self):
         """初始化所有需要的方法"""
@@ -1394,7 +1596,8 @@ class MainWindow(QMainWindow):
                         'y': self.y()
                     }
                 },
-                'cpu_cores': self.cpu_spin.value()  # 保存 CPU 核心数设置
+                'cpu_cores': self.cpu_spin.value(),
+                'compression_scheme': self.scheme_combo.currentData()  # 保存压缩方案
             })
             
             with open(self.settings_file, 'w', encoding='utf-8') as f:
@@ -2248,52 +2451,104 @@ class MainWindow(QMainWindow):
         if self.tree.topLevelItemCount() > 0:
             self.on_item_changed(self.tree.topLevelItem(0), 0)
 
-    def invert_selection(self):
-        """反选所有项目"""
+    def deselect_all_items(self):
+        """取消选择所有项目"""
         self.tree.blockSignals(True)  # 暂时阻止信号以提高性能
         
-        def invert_check_state(item):
-            # 只反选文件项目，不反选文件夹
-            if item.childCount() == 0:  # 如果是文件
-                current_state = item.checkState(0)
-                new_state = Qt.CheckState.Unchecked if current_state == Qt.CheckState.Checked else Qt.CheckState.Checked
-                item.setCheckState(0, new_state)
-            
-            # 递归处理子项目
+        def set_check_state(item, state):
+            item.setCheckState(0, state)
             for i in range(item.childCount()):
-                invert_check_state(item.child(i))
-                
-            # 如果是文件夹，根据子项目状态更新自身状态
-            if item.childCount() > 0:
-                checked_count = 0
-                total_files = 0
-                
-                def count_files(folder_item):
-                    nonlocal checked_count, total_files
-                    for i in range(folder_item.childCount()):
-                        child = folder_item.child(i)
-                        if child.childCount() == 0:  # 如果是文件
-                            total_files += 1
-                            if child.checkState(0) == Qt.CheckState.Checked:
-                                checked_count += 1
-                        else:  # 如果是文件夹
-                            count_files(child)
-                
-                count_files(item)
-                
-                if total_files > 0:
-                    if checked_count == total_files:
-                        item.setCheckState(0, Qt.CheckState.Checked)
-                    elif checked_count == 0:
-                        item.setCheckState(0, Qt.CheckState.Unchecked)
-                    else:
-                        item.setCheckState(0, Qt.CheckState.PartiallyChecked)
+                set_check_state(item.child(i), state)
         
         # 遍历所有顶层项目
         for i in range(self.tree.topLevelItemCount()):
-            invert_check_state(self.tree.topLevelItem(i))
+            set_check_state(self.tree.topLevelItem(i), Qt.CheckState.Unchecked)
         
         self.tree.blockSignals(False)  # 恢复信号
+        # 手动触发一次更新
+        if self.tree.topLevelItemCount() > 0:
+            self.on_item_changed(self.tree.topLevelItem(0), 0)
+
+    def invert_selection(self):
+        """反选所有项目
+        
+        算法：
+        1. 第一遍：反转所有文件的选中状态，同时记录每个文件夹的子文件统计
+        2. 第二遍：根据记录更新文件夹状态（从叶子向上，避免重复计算）
+        """
+        self.tree.blockSignals(True)
+        
+        # 用于记录文件夹的直系子文件统计
+        folder_stats = {}
+        
+        def process_item(item):
+            """递归处理，返回该文件夹的子文件统计"""
+            if item.childCount() == 0:
+                # 文件：反转选中状态
+                current_state = item.checkState(0)
+                new_state = Qt.CheckState.Unchecked if current_state == Qt.CheckState.Checked else Qt.CheckState.Checked
+                item.setCheckState(0, new_state)
+                return {'checked': 1 if new_state == Qt.CheckState.Checked else 0, 'total': 1}
+            else:
+                # 文件夹：先处理所有子项，累加统计
+                checked = 0
+                total = 0
+                
+                for i in range(item.childCount()):
+                    child = item.child(i)
+                    child_stats = process_item(child)
+                    checked += child_stats['checked']
+                    total += child_stats['total']
+                
+                folder_stats[item] = {'checked': checked, 'total': total}
+                return {'checked': checked, 'total': total}
+        
+        # 第一遍：处理所有顶层项目（反转文件+收集统计）
+        for i in range(self.tree.topLevelItemCount()):
+            process_item(self.tree.topLevelItem(i))
+        
+        # 第二遍：更新文件夹复选框状态（从叶子向上）
+        def update_folder(item):
+            """更新文件夹的复选框状态"""
+            if item.childCount() == 0:
+                return
+            
+            # 累加所有子文件夹的统计
+            checked = 0
+            total = 0
+            
+            for i in range(item.childCount()):
+                child = item.child(i)
+                if child.childCount() > 0:
+                    # 子文件夹，先更新它
+                    update_folder(child)
+                    child_stats = folder_stats.get(child, {'checked': 0, 'total': 0})
+                    checked += child_stats['checked']
+                    total += child_stats['total']
+                else:
+                    # 直接子文件
+                    total += 1
+                    if child.checkState(0) == Qt.CheckState.Checked:
+                        checked += 1
+            
+            # 更新当前文件夹状态
+            if total > 0:
+                if checked == total:
+                    item.setCheckState(0, Qt.CheckState.Checked)
+                elif checked == 0:
+                    item.setCheckState(0, Qt.CheckState.Unchecked)
+                else:
+                    item.setCheckState(0, Qt.CheckState.PartiallyChecked)
+            else:
+                item.setCheckState(0, Qt.CheckState.Unchecked)
+        
+        # 更新所有顶层文件夹
+        for i in range(self.tree.topLevelItemCount()):
+            top_item = self.tree.topLevelItem(i)
+            if top_item.childCount() > 0:
+                update_folder(top_item)
+        
+        self.tree.blockSignals(False)
 
     def update_status_bar(self):
         """更新状态栏显示当前选中视频的信息"""
