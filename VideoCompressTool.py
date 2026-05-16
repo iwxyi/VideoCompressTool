@@ -31,7 +31,7 @@ COMPRESSION_SCHEMES = {
         'codec': 'libx264',
         'use_hardware': False,
         'speed': '★★★★★',
-        'quality': '★★★☆☆',
+        'quality_display': '★★★☆☆',
         'cpu_usage': '低',
         'compression': '30%',
         'scene': '日常备份、快速处理',
@@ -44,12 +44,12 @@ COMPRESSION_SCHEMES = {
         'codec': 'libx264',
         'use_hardware': False,
         'speed': '★★★☆☆',
-        'quality': '★★★★☆',
+        'quality_display': '★★★★☆',
         'cpu_usage': '中',
         'compression': '50%',
         'scene': '日常分享（推荐）',
     },
-    'quality': {
+    'high_quality': {
         'name': '高质量',
         'description': '画质更好，体积更小，速度较慢',
         'preset': 'slow',
@@ -57,7 +57,7 @@ COMPRESSION_SCHEMES = {
         'codec': 'libx264',
         'use_hardware': False,
         'speed': '★★☆☆☆',
-        'quality': '★★★★★',
+        'quality_display': '★★★★★',
         'cpu_usage': '高',
         'compression': '60%',
         'scene': '高质量存档、重要素材',
@@ -70,7 +70,7 @@ COMPRESSION_SCHEMES = {
         'codec': 'libx265',
         'use_hardware': False,
         'speed': '★★☆☆☆',
-        'quality': '★★★★★',
+        'quality_display': '★★★★★',
         'cpu_usage': '高',
         'compression': '70%',
         'scene': '长期存档、节省空间',
@@ -86,7 +86,7 @@ HARDWARE_SCHEMES = {
         'quality': 75,
         'use_hardware': True,
         'speed': '★★★★★',
-        'quality': '★★★★☆',
+        'quality_display': '★★★★☆',
         'cpu_usage': '极低',
         'compression': '40%',
         'scene': 'Mac日常使用、快速处理',
@@ -98,7 +98,7 @@ HARDWARE_SCHEMES = {
         'quality': 75,
         'use_hardware': True,
         'speed': '★★★★★',
-        'quality': '★★★★★',
+        'quality_display': '★★★★★',
         'cpu_usage': '极低',
         'compression': '65%',
         'scene': 'Mac存档、最佳选择',
@@ -187,6 +187,7 @@ def estimate_appropriate_bitrate(input_video_path, quantization_coef):
 class VideoCompressThread(QThread):
     progress_signal = pyqtSignal(dict)
     finished_signal = pyqtSignal()
+    uncheck_item_signal = pyqtSignal(int)  # 信号：取消勾选指定的项目（传递 item id）
 
     def __init__(self, folder_path, target_folder, delete_source, quantization_coef, tree_widget):
         super().__init__()
@@ -197,6 +198,8 @@ class VideoCompressThread(QThread):
         self.tree = tree_widget
         self.is_running = True
         self.current_process = None
+        # 跟踪正在取消勾选的项目，避免重复处理
+        self._pending_uncheck_items = set()
         # 从主窗口获取当前设置的 CPU 核心数和压缩方案
         window = tree_widget.window()
         self.cpu_cores = window.cpu_spin.value() if window else max(1, multiprocessing.cpu_count() // 2)
@@ -244,14 +247,14 @@ class VideoCompressThread(QThread):
             preset = self.scheme.get('preset', 'medium')
             command.extend(['-preset', preset])
 
-            # 添加 CRF 参数（优先使用 CRF，fallback 到比特率）
+            # 添加 CRF 参数（优先使用方案预设 CRF，fallback 到比特率）
             if 'crf' in self.scheme:
-                # CRF 模式下，量化系数影响 CRF 值
-                crf = int(self.quantization_coef * 100)  # 将 0.01-1.00 映射到 CRF
+                # CRF 模式下，使用方案预设的 CRF 值
+                crf = self.scheme.get('crf', 23)
                 crf = max(0, min(51, crf))  # 限制在有效范围内
                 command.extend(['-crf', str(crf)])
             else:
-                # 使用比特率模式
+                # 使用比特率模式（量化系数用于比特率计算）
                 command.extend(['-b:v', str(appropriate_bitrate)])
 
         # 通用参数
@@ -266,6 +269,10 @@ class VideoCompressThread(QThread):
         # 像素格式
         if not codec.endswith('videotoolbox'):
             command.extend(['-pix_fmt', 'yuv420p'])
+            
+        # HEVC/H.265 需要添加 tag 才能被 QuickTime 和 Finder 识别
+        if codec in ['libx265', 'hevc_videotoolbox']:
+            command.extend(['-tag:v', 'hvc1'])
 
         # 线程数（非硬件加速时使用）
         if not self.scheme.get('use_hardware'):
@@ -279,34 +286,50 @@ class VideoCompressThread(QThread):
             os.makedirs(self.target_folder)
 
         video_extensions = ['.mp4', '.avi', '.mov', '.mkv']
-        files_to_process = []
         
-        # 收集选中的文件
-        def collect_checked_files(item):
-            if item.checkState(0) != Qt.CheckState.Unchecked:  # 处理选中和部分选中的项目
-                # 如果是文件
-                if item.childCount() == 0:
-                    file_path = item.data(0, Qt.ItemDataRole.UserRole)
-                    if file_path and os.path.splitext(file_path)[1].lower() in video_extensions:
-                        rel_path = os.path.relpath(os.path.dirname(file_path), self.folder_path)
-                        files_to_process.append((file_path, rel_path))
-                # 如果是文件夹，递归处理选中的子项目
-                for i in range(item.childCount()):
-                    collect_checked_files(item.child(i))
+        # 查找第一个选中的文件（不是文件夹）
+        def find_first_selected_file():
+            """查找第一个选中的文件项目"""
+            
+            def scan_item(item):
+                if item.checkState(0) != Qt.CheckState.Unchecked:
+                    # 跳过正在取消勾选的项目
+                    if id(item) in self._pending_uncheck_items:
+                        return None
+                    # 如果是文件（没有子节点）
+                    if item.childCount() == 0:
+                        file_path = item.data(0, Qt.ItemDataRole.UserRole)
+                        if file_path and os.path.splitext(file_path)[1].lower() in video_extensions:
+                            return (file_path, item)
+                    # 如果是文件夹，递归查找
+                    for i in range(item.childCount()):
+                        result = scan_item(item.child(i))
+                        if result:
+                            return result
+                return None
+            
+            iterator = QTreeWidgetItemIterator(self.tree)
+            while iterator.value():
+                item = iterator.value()
+                if item.parent() is None:
+                    result = scan_item(item)
+                    if result:
+                        return result
+                iterator += 1
+            return None, None
 
-        # 从树形控件的根节点开始收集选中的文件
-        iterator = QTreeWidgetItemIterator(self.tree)
-        while iterator.value():
-            item = iterator.value()
-            if item.parent() is None:  # 只处理顶层项目
-                collect_checked_files(item)
-            iterator += 1
-
-        # 处理收集到的文件
-        for file_path, rel_path in files_to_process:
-            if not self.is_running:
+        # 循环处理选中的文件
+        while self.is_running:
+            # 每次都获取第一个选中的文件
+            file_path, item = find_first_selected_file()
+            
+            if not file_path:
+                # 没有待处理的文件，退出循环
                 break
-
+            
+            # 获取相对路径
+            rel_path = os.path.relpath(os.path.dirname(file_path), self.folder_path)
+            
             try:
                 # 检查文件是否存在
                 if not os.path.exists(file_path):
@@ -321,6 +344,9 @@ class VideoCompressThread(QThread):
                     if window:
                         window.save_compression_history(file_path, error_info)
                     self.progress_signal.emit(error_info)
+                    # 添加到待取消列表，避免重复处理
+                    self._pending_uncheck_items.add(id(item))
+                    self.uncheck_item_signal.emit(id(item))
                     continue
 
                 try:
@@ -353,21 +379,15 @@ class VideoCompressThread(QThread):
                             "status": "获取信息失败",
                             "error": True
                         })
+                        # 添加到待取消列表，避免重复处理
+                        self._pending_uncheck_items.add(id(item))
+                        self.uncheck_item_signal.emit(id(item))
                         continue
 
                     # 检查是否需要压缩
                     # 0.95 是比较合适的，但是 0.94 这种压缩后可能比例也就小 1%，不如多算一点
                     if current_bitrate and appropriate_bitrate >= current_bitrate * 0.9:
                         print(f"无需压缩：{file}，新比特率（{appropriate_bitrate/1024/1024:.2f}Mbps）接近或高于原比特率（{current_bitrate/1024/1024:.2f}Mbps）")
-                        
-                        # 查找对应的树形项目
-                        item = None
-                        iterator = QTreeWidgetItemIterator(self.tree)
-                        while iterator.value():
-                            if iterator.value().data(0, Qt.ItemDataRole.UserRole) == file_path:
-                                item = iterator.value()
-                                break
-                            iterator += 1
                         
                         # 检查是否已有比特率数据
                         has_existing_data = False
@@ -404,6 +424,10 @@ class VideoCompressThread(QThread):
                             }
                             self.progress_signal.emit(progress_data)
                         
+                        # 添加到待取消列表，避免重复处理
+                        self._pending_uncheck_items.add(id(item))
+                        # 取消勾选
+                        self.uncheck_item_signal.emit(id(item))
                         continue
 
                     # 发送开始压缩信号，更新视频信息
@@ -567,6 +591,9 @@ class VideoCompressThread(QThread):
                                     "status": "完成(属性复制失败)"
                                 })
                             self.progress_signal.emit(progress_data)
+                            # 添加到待取消列表，避免重复处理
+                            self._pending_uncheck_items.add(id(item))
+                            self.uncheck_item_signal.emit(id(item))
                         else:
                             print(f"压缩失败：{file}")
                             progress_data.update({
@@ -574,6 +601,9 @@ class VideoCompressThread(QThread):
                                 "impact_level": "未知"
                             })
                             self.progress_signal.emit(progress_data)
+                            # 添加到待取消列表，避免重复处理
+                            self._pending_uncheck_items.add(id(item))
+                            self.uncheck_item_signal.emit(id(item))
 
                     except Exception as e:
                         print(f"压缩视频失败：{e}")
@@ -592,6 +622,9 @@ class VideoCompressThread(QThread):
                     if window:
                         window.save_compression_history(file_path, error_info)
                     self.progress_signal.emit(error_info)
+                    # 添加到待取消列表，避免重复处理
+                    self._pending_uncheck_items.add(id(item))
+                    self.uncheck_item_signal.emit(id(item))
                     continue
 
             except Exception as e:
@@ -610,6 +643,9 @@ class VideoCompressThread(QThread):
                     print(f"无法保存错误信息：window is None")
                 
                 self.progress_signal.emit(error_info)
+                # 添加到待取消列表，避免重复处理
+                self._pending_uncheck_items.add(id(item))
+                item.setCheckState(0, Qt.CheckState.Unchecked)
                 continue
 
         self.finished_signal.emit()
@@ -1064,6 +1100,24 @@ class MainWindow(QMainWindow):
         self.coef_spin.setSingleStep(0.01)
         self.coef_spin.setDecimals(2)
         self.coef_spin.setValue(0.12)
+        self.coef_spin.setToolTip(
+            "<b>量化系数（Quantization Parameter）</b><br>"
+            "<hr>"
+            "<b>作用：</b>控制视频压缩时的画质损失程度<br><br>"
+            "<b>数值变化的影响：</b><br>"
+            "&nbsp;&nbsp;• 值越小 → 画质越好、文件越大、速度越慢<br>"
+            "&nbsp;&nbsp;• 值越大 → 画质越差、文件越小、速度越快<br><br>"
+            "<b>推荐档位：</b><br>"
+            "&nbsp;&nbsp;• <b>0.07-0.10</b>：高质量，画质损失极小，文件较大<br>"
+            "&nbsp;&nbsp;• <b>0.10-0.13</b>：均衡画质，推荐日常使用<br>"
+            "&nbsp;&nbsp;• <b>0.13-0.18</b>：轻度压缩，画质可接受<br>"
+            "&nbsp;&nbsp;• <b>0.18-0.25</b>：高压缩，画质明显下降<br><br>"
+            "<b>计算原理：</b><br>"
+            "量化系数用于估算目标比特率：<br>"
+            "目标比特率 = 宽 × 高 × 帧率 × 量化系数<br><br>"
+            "<b>说明：</b>该参数仅在 CRF 模式下生效，"
+            "硬件加速方案会自动使用内置的质量参数。"
+        )
         self.coef_spin.valueChanged.connect(self.on_coef_changed)
 
         # 添加警告提示
@@ -1280,6 +1334,14 @@ class MainWindow(QMainWindow):
         if self.scheme_combo.count() > 0:
             self.scheme_combo.setCurrentIndex(0)
 
+    def get_current_scheme(self):
+        """获取当前选中的压缩方案"""
+        scheme_id = self.scheme_combo.currentData()
+        if scheme_id and scheme_id in self.all_schemes:
+            return scheme_id, self.all_schemes[scheme_id]
+        # 备用返回
+        return 'balanced', self.all_schemes.get('balanced', COMPRESSION_SCHEMES['balanced'])
+
     def update_scheme_description(self, scheme_id):
         """更新方案说明 - 显示详细对比"""
         if scheme_id in self.all_schemes:
@@ -1287,7 +1349,8 @@ class MainWindow(QMainWindow):
             
             # 构建详细对比信息
             speed = scheme.get('speed', '★★★☆☆')
-            quality = scheme.get('quality', '★★★★☆')
+            # 优先使用 quality_display（星号评分），否则用 quality（数字或默认）
+            quality = scheme.get('quality_display', scheme.get('quality', '★★★★☆'))
             cpu = scheme.get('cpu_usage', '中')
             compression = scheme.get('compression', '50%')
             scene = scheme.get('scene', '')
@@ -1938,6 +2001,7 @@ class MainWindow(QMainWindow):
         self.compress_thread.setParent(self)
         self.compress_thread.progress_signal.connect(self.update_progress)
         self.compress_thread.finished_signal.connect(self.compression_finished)
+        self.compress_thread.uncheck_item_signal.connect(self.uncheck_tree_item)
         self.compress_thread.start()
 
     def stop_compression(self):
@@ -2082,6 +2146,10 @@ class MainWindow(QMainWindow):
                 self.compression_stats['original_total_size'] += data["original_size"]
             if "compressed_size" in data:
                 self.compression_stats['compressed_total_size'] += data["compressed_size"]
+            
+            # 压缩完成，设置文字颜色为灰色
+            for col in range(item.columnCount()):
+                item.setForeground(col, QColor(128, 128, 128))
 
     def compression_finished(self):
         """压缩完成后的处理"""
@@ -2108,8 +2176,33 @@ class MainWindow(QMainWindow):
             'current_file': ''
         }
 
+    def uncheck_tree_item(self, item_id):
+        """在工作线程中安全地取消勾选树形项目"""
+        # 从待取消列表中移除
+        if hasattr(self, 'compress_thread') and self.compress_thread:
+            self.compress_thread._pending_uncheck_items.discard(item_id)
+        
+        # 找到对应的 item 并取消勾选
+        iterator = QTreeWidgetItemIterator(self.tree)
+        while iterator.value():
+            item = iterator.value()
+            if id(item) == item_id:
+                item.setCheckState(0, Qt.CheckState.Unchecked)
+                break
+            iterator += 1
+
     def closeEvent(self, event):
         """程序关闭时的处理"""
+        # 先停止压缩线程
+        if hasattr(self, 'compress_thread') and self.compress_thread is not None:
+            self.compress_thread.is_running = False
+            if self.compress_thread.current_process:
+                self.compress_thread.current_process.terminate()
+            self.compress_thread.wait(2000)  # 等待最多2秒
+            if self.compress_thread.isRunning():
+                self.compress_thread.terminate()
+                self.compress_thread.wait(1000)
+        
         # 关闭数据库连接
         try:
             if hasattr(self, 'conn'):
