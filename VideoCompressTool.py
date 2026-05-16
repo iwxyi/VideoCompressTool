@@ -187,7 +187,7 @@ def estimate_appropriate_bitrate(input_video_path, quantization_coef):
 class VideoCompressThread(QThread):
     progress_signal = pyqtSignal(dict)
     finished_signal = pyqtSignal()
-    uncheck_item_signal = pyqtSignal(int)  # 信号：取消勾选指定的项目（传递 item id）
+    uncheck_item_signal = pyqtSignal(str)  # 信号：取消勾选指定的项目（传递文件路径）
 
     def __init__(self, folder_path, target_folder, delete_source, quantization_coef, tree_widget):
         super().__init__()
@@ -198,7 +198,7 @@ class VideoCompressThread(QThread):
         self.tree = tree_widget
         self.is_running = True
         self.current_process = None
-        # 跟踪正在取消勾选的项目，避免重复处理
+        # 跟踪正在取消勾选的文件路径，避免重复处理
         self._pending_uncheck_items = set()
         # 从主窗口获取当前设置的 CPU 核心数和压缩方案
         window = tree_widget.window()
@@ -294,11 +294,11 @@ class VideoCompressThread(QThread):
             def scan_item(item):
                 if item.checkState(0) != Qt.CheckState.Unchecked:
                     # 跳过正在取消勾选的项目
-                    if id(item) in self._pending_uncheck_items:
+                    file_path = item.data(0, Qt.ItemDataRole.UserRole)
+                    if file_path in self._pending_uncheck_items:
                         return None
                     # 如果是文件（没有子节点）
                     if item.childCount() == 0:
-                        file_path = item.data(0, Qt.ItemDataRole.UserRole)
                         if file_path and os.path.splitext(file_path)[1].lower() in video_extensions:
                             return (file_path, item)
                     # 如果是文件夹，递归查找
@@ -320,6 +320,13 @@ class VideoCompressThread(QThread):
 
         # 循环处理选中的文件
         while self.is_running:
+            # 每次循环都从 UI 读取最新配置
+            window = self.parent()
+            if window:
+                self.cpu_cores = window.cpu_spin.value()
+                self.scheme_id, self.scheme = window.get_current_scheme()
+                self.delete_source = window.replace_source_cb.isChecked()
+            
             # 每次都获取第一个选中的文件
             file_path, item = find_first_selected_file()
             
@@ -345,8 +352,8 @@ class VideoCompressThread(QThread):
                         window.save_compression_history(file_path, error_info)
                     self.progress_signal.emit(error_info)
                     # 添加到待取消列表，避免重复处理
-                    self._pending_uncheck_items.add(id(item))
-                    self.uncheck_item_signal.emit(id(item))
+                    self._pending_uncheck_items.add(file_path)
+                    self.uncheck_item_signal.emit(file_path)
                     continue
 
                 try:
@@ -380,8 +387,8 @@ class VideoCompressThread(QThread):
                             "error": True
                         })
                         # 添加到待取消列表，避免重复处理
-                        self._pending_uncheck_items.add(id(item))
-                        self.uncheck_item_signal.emit(id(item))
+                        self._pending_uncheck_items.add(file_path)
+                        self.uncheck_item_signal.emit(file_path)
                         continue
 
                     # 检查是否需要压缩
@@ -425,9 +432,9 @@ class VideoCompressThread(QThread):
                             self.progress_signal.emit(progress_data)
                         
                         # 添加到待取消列表，避免重复处理
-                        self._pending_uncheck_items.add(id(item))
+                        self._pending_uncheck_items.add(file_path)
                         # 取消勾选
-                        self.uncheck_item_signal.emit(id(item))
+                        self.uncheck_item_signal.emit(file_path)
                         continue
 
                     # 发送开始压缩信号，更新视频信息
@@ -501,12 +508,16 @@ class VideoCompressThread(QThread):
                         if return_code is None:
                             self.current_process.terminate()
                             print("压缩进程被终止")
+                            self._pending_uncheck_items.add(file_path)
+                            self.uncheck_item_signal.emit(file_path)
                             return
                         elif return_code != 0:
                             stderr_output = self.current_process.stderr.read()
                             print(f"压缩失败，错误码：{return_code}，错误信息：{stderr_output}")
                             progress_data.update({"status": "压缩失败"})
                             self.progress_signal.emit(progress_data)
+                            self._pending_uncheck_items.add(file_path)
+                            self.uncheck_item_signal.emit(file_path)
                             return
 
                         if not self.is_running:
@@ -592,8 +603,8 @@ class VideoCompressThread(QThread):
                                 })
                             self.progress_signal.emit(progress_data)
                             # 添加到待取消列表，避免重复处理
-                            self._pending_uncheck_items.add(id(item))
-                            self.uncheck_item_signal.emit(id(item))
+                            self._pending_uncheck_items.add(file_path)
+                            self.uncheck_item_signal.emit(file_path)
                         else:
                             print(f"压缩失败：{file}")
                             progress_data.update({
@@ -602,8 +613,8 @@ class VideoCompressThread(QThread):
                             })
                             self.progress_signal.emit(progress_data)
                             # 添加到待取消列表，避免重复处理
-                            self._pending_uncheck_items.add(id(item))
-                            self.uncheck_item_signal.emit(id(item))
+                            self._pending_uncheck_items.add(file_path)
+                            self.uncheck_item_signal.emit(file_path)
 
                     except Exception as e:
                         print(f"压缩视频失败：{e}")
@@ -623,8 +634,8 @@ class VideoCompressThread(QThread):
                         window.save_compression_history(file_path, error_info)
                     self.progress_signal.emit(error_info)
                     # 添加到待取消列表，避免重复处理
-                    self._pending_uncheck_items.add(id(item))
-                    self.uncheck_item_signal.emit(id(item))
+                    self._pending_uncheck_items.add(file_path)
+                    self.uncheck_item_signal.emit(file_path)
                     continue
 
             except Exception as e:
@@ -644,7 +655,7 @@ class VideoCompressThread(QThread):
                 
                 self.progress_signal.emit(error_info)
                 # 添加到待取消列表，避免重复处理
-                self._pending_uncheck_items.add(id(item))
+                self._pending_uncheck_items.add(file_path)
                 item.setCheckState(0, Qt.CheckState.Unchecked)
                 continue
 
@@ -2176,17 +2187,17 @@ class MainWindow(QMainWindow):
             'current_file': ''
         }
 
-    def uncheck_tree_item(self, item_id):
+    def uncheck_tree_item(self, file_path):
         """在工作线程中安全地取消勾选树形项目"""
         # 从待取消列表中移除
         if hasattr(self, 'compress_thread') and self.compress_thread:
-            self.compress_thread._pending_uncheck_items.discard(item_id)
+            self.compress_thread._pending_uncheck_items.discard(file_path)
         
         # 找到对应的 item 并取消勾选
         iterator = QTreeWidgetItemIterator(self.tree)
         while iterator.value():
             item = iterator.value()
-            if id(item) == item_id:
+            if item.data(0, Qt.ItemDataRole.UserRole) == file_path:
                 item.setCheckState(0, Qt.CheckState.Unchecked)
                 break
             iterator += 1
